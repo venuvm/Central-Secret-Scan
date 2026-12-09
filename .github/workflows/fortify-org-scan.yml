@@ -1,0 +1,70 @@
+# Central repo: .github/workflows/fortify-org-scan.yml
+# Scans the default branch of every non-archived repo in the listed orgs.
+name: Fortify enterprise scan
+on:
+  schedule:
+    - cron: "30 20 * * 6"   # Sundays 02:00 IST
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ORGS: "org-one org-two"   # EDIT: your GitHub orgs
+  GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
+
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    outputs:
+      batches: ${{ steps.list.outputs.batches }}
+    steps:
+      - id: list
+        run: |
+          set -euo pipefail
+          for org in $ORGS; do
+            gh api --paginate "orgs/$org/repos?per_page=100" \
+              --jq '.[] | select((.archived | not) and .size > 0) | "\(.full_name):\(.default_branch)"'
+          done > repos.txt
+          batches=$(jq -R . repos.txt | jq -sc '[range(0; length; 10) as $i | .[$i:$i+10] | join(" ")]')
+          echo "batches=$batches" >> "$GITHUB_OUTPUT"
+
+  scan:
+    needs: discover
+    runs-on: ubuntu-latest   # use a self-hosted runner if SSC is internal
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        batch: ${{ fromJson(needs.discover.outputs.batches) }}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: fortify/github-action/setup@v3
+        with:
+          fcli: bootstrapped
+      - name: Submit scans
+        env:
+          SSC_URL: ${{ vars.SSC_URL }}
+          SSC_TOKEN: ${{ secrets.SSC_TOKEN }}
+          SC_SAST_TOKEN: ${{ secrets.SC_SAST_TOKEN }}
+          BATCH: ${{ matrix.batch }}
+          DO_WAIT: "false"          # queue the scan and move on
+          DO_SAST_EXPORT: "false"   # results are reviewed in SSC
+        run: |
+          failed=0
+          for entry in $BATCH; do
+            repo="${entry%%:*}"
+            branch="${entry#*:}"
+            echo "::group::$repo ($branch)"
+            rm -rf src
+            if gh repo clone "$repo" src -- --depth 1; then
+              (cd src && SSC_APPVERSION="$repo:$branch" fcli action run ci) || failed=1
+            else
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $failed

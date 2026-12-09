@@ -1,17 +1,18 @@
 # Central repo: .github/workflows/fortify-org-scan.yml
-# Scans the default branch of every non-archived repo in the listed orgs.
+# Scans the default branch of every non-archived repo owned by the accounts in OWNERS.
 name: Fortify enterprise scan
 on:
   schedule:
-    - cron: "30 20 * * 6"   # Sundays 02:00 IST
+    - cron: "30 20 * * 6"   # Sundays 02:00 IST (remove these 2 lines for manual runs only)
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  ORGS: "secret-scan "   # EDIT: your GitHub orgs
-  GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
+  OWNERS: "venuvm"                        # EDIT: space-separated GitHub usernames
+  EXCLUDE: "venuvm/Central-Secret-Scan"   # EDIT: repos to skip (space-separated)
+  GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }} # used for listing AND cloning
 
 jobs:
   discover:
@@ -22,10 +23,18 @@ jobs:
       - id: list
         run: |
           set -euo pipefail
-          for org in $ORGS; do
-            gh api --paginate "orgs/$org/repos?per_page=100" \
-              --jq '.[] | select((.archived | not) and .size > 0) | "\(.full_name):\(.default_branch)"'
-          done > repos.txt
+          gh api --paginate "user/repos?affiliation=owner&per_page=100" \
+            --jq '.[] | select((.archived | not) and .size > 0) | "\(.full_name):\(.default_branch)"' > all.txt
+          : > repos.txt
+          for owner in $OWNERS; do
+            grep -i "^$owner/" all.txt >> repos.txt || true
+          done
+          for ex in $EXCLUDE; do
+            grep -vi "^$ex:" repos.txt > tmp.txt || true
+            mv tmp.txt repos.txt
+          done
+          test -s repos.txt || { echo "No repos found for: $OWNERS"; exit 1; }
+          cat repos.txt
           batches=$(jq -R . repos.txt | jq -sc '[range(0; length; 10) as $i | .[$i:$i+10] | join(" ")]')
           echo "batches=$batches" >> "$GITHUB_OUTPUT"
 

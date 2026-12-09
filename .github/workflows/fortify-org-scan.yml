@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  ORGS: "org-one org-two"   # EDIT: your GitHub orgs
+  ORGS: "secret-scan"   # EDIT: your GitHub orgs
   GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
 
 jobs:

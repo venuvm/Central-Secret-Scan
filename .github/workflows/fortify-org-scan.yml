@@ -1,18 +1,20 @@
-# Central repo: .github/workflows/fortify-org-scan.yml
-# Scans the default branch of every non-archived repo owned by the accounts in OWNERS.
-name: Fortify enterprise scan
+# Central repo: .github/workflows/secret-scan-all-repos.yml
+# Scans the FULL git history of every non-archived repo in the listed orgs/users for hard-coded secrets.
+# Uses only the open-source gitleaks binary - no third-party GitHub Actions needed
+# (works with "only actions owned by <you>" policies). Secret values are redacted in all output.
+name: Org-wide secret scan
 on:
   schedule:
-    - cron: "30 20 * * 6"   # Sundays 02:00 IST (remove these 2 lines for manual runs only)
+    - cron: "30 20 * * 6"   # Sundays 02:00 IST (delete these 2 lines for manual runs only)
   workflow_dispatch:
 
 permissions:
   contents: read
 
 env:
-  OWNERS: "venuvm"                        # EDIT: space-separated GitHub usernames
-  EXCLUDE: "venuvm/Central-Secret-Scan"   # EDIT: repos to skip (space-separated)
-  GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }} # used for listing AND cloning
+  OWNERS: "venuvm"                        # EDIT: space-separated org names and/or usernames
+  EXCLUDE: "venuvm/Central-Secret-Scan"   # EDIT: repos to skip (space-separated, owner/repo)
+  GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }} # token with read access to all target repos
 
 jobs:
   discover:
@@ -23,57 +25,81 @@ jobs:
       - id: list
         run: |
           set -euo pipefail
-          gh api --paginate "user/repos?affiliation=owner&per_page=100" \
-            --jq '.[] | select((.archived | not) and .size > 0) | "\(.full_name):\(.default_branch)"' > all.txt
           : > repos.txt
           for owner in $OWNERS; do
-            grep -i "^$owner/" all.txt >> repos.txt || true
+            type=$(gh api "users/$owner" --jq .type)
+            if [ "$type" = "Organization" ]; then
+              gh api --paginate "orgs/$owner/repos?per_page=100&type=all" \
+                --jq '.[] | select((.archived | not) and .size > 0) | .full_name' >> repos.txt
+            else
+              gh api --paginate "user/repos?affiliation=owner&per_page=100" \
+                --jq '.[] | select((.archived | not) and .size > 0) | .full_name' \
+                | grep -i "^$owner/" >> repos.txt || true
+            fi
           done
           for ex in $EXCLUDE; do
-            grep -vi "^$ex:" repos.txt > tmp.txt || true
+            grep -vix "$ex" repos.txt > tmp.txt || true
             mv tmp.txt repos.txt
           done
           test -s repos.txt || { echo "No repos found for: $OWNERS"; exit 1; }
-          cat repos.txt
+          echo "Repos to scan: $(wc -l < repos.txt)"; cat repos.txt
           batches=$(jq -R . repos.txt | jq -sc '[range(0; length; 10) as $i | .[$i:$i+10] | join(" ")]')
           echo "batches=$batches" >> "$GITHUB_OUTPUT"
 
   scan:
     needs: discover
-    runs-on: ubuntu-latest   # use a self-hosted runner if SSC is internal
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 5
       matrix:
         batch: ${{ fromJson(needs.discover.outputs.batches) }}
     steps:
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-      - uses: fortify/github-action/setup@v3
-        with:
-          fcli: bootstrapped
-      - name: Submit scans
-        env:
-          SSC_URL: ${{ vars.SSC_URL }}
-          SSC_TOKEN: ${{ secrets.SSC_TOKEN }}
-          SC_SAST_TOKEN: ${{ secrets.SC_SAST_TOKEN }}
-          BATCH: ${{ matrix.batch }}
-          DO_WAIT: "false"          # queue the scan and move on
-          DO_SAST_EXPORT: "false"   # results are reviewed in SSC
+      - name: Install gitleaks
         run: |
-          failed=0
-          for entry in $BATCH; do
-            repo="${entry%%:*}"
-            branch="${entry#*:}"
-            echo "::group::$repo ($branch)"
-            rm -rf src
-            if gh repo clone "$repo" src -- --depth 1; then
-              (cd src && SSC_APPVERSION="$repo:$branch" fcli action run ci) || failed=1
+          set -euo pipefail
+          tag=$(gh api repos/gitleaks/gitleaks/releases/latest --jq .tag_name)
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/${tag}/gitleaks_${tag#v}_linux_x64.tar.gz" \
+            | tar xz gitleaks
+          sudo mv gitleaks /usr/local/bin/
+          gitleaks version
+
+      - name: Scan repositories
+        env:
+          BATCH: ${{ matrix.batch }}
+        run: |
+          leaks=0; errors=0
+          {
+            echo "### Secret scan results"
+            echo "| Repo | Findings |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          details=""
+          for repo in $BATCH; do
+            echo "::group::$repo"
+            rm -rf src report.json
+            if ! gh repo clone "$repo" src; then      # full history, not shallow
+              echo "::error::could not clone $repo"
+              echo "| $repo | clone failed |" >> "$GITHUB_STEP_SUMMARY"
+              errors=1; echo "::endgroup::"; continue
+            fi
+            rc=0
+            gitleaks git src --redact --no-banner --report-format json --report-path report.json || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "| $repo | none |" >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$rc" -eq 1 ]; then
+              n=$(jq length report.json)
+              echo "| $repo | **$n** |" >> "$GITHUB_STEP_SUMMARY"
+              details+=$'\n'"#### $repo"$'\n'"| Rule | File | Line | Commit |"$'\n'"|---|---|---|---|"$'\n'
+              details+=$(jq -r '.[] | "| \(.RuleID) | \(.File) | \(.StartLine) | \(.Commit[0:8]) |"' report.json)$'\n'
+              leaks=1
             else
-              failed=1
+              echo "::error::gitleaks failed on $repo (exit $rc)"
+              echo "| $repo | scan error |" >> "$GITHUB_STEP_SUMMARY"
+              errors=1
             fi
             echo "::endgroup::"
           done
-          exit $failed
+          [ -n "$details" ] && echo "$details" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$leaks" -eq 1 ]; then echo "::error::Secrets found - see the job summary"; fi
+          [ "$leaks" -eq 0 ] && [ "$errors" -eq 0 ]

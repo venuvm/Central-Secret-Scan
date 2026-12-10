@@ -140,7 +140,7 @@ jobs:
           SSC_URL: ${{ vars.SSC_URL }}
           SSC_TOKEN: ${{ secrets.SSC_TOKEN }}
           SC_SAST_TOKEN: ${{ secrets.SC_SAST_TOKEN }}
-          SSC_LOGIN_EXTRA_OPTS: "-k"   # skip SSL certificate checks for the ci action's SSC login
+          SSC_LOGIN_EXTRA_OPTS: "-k --disable=sc-dast"   # skip SSL checks; SC-DAST is not used here
           DO_APPVERSION_SUMMARY: "false"
           DO_SAST_EXPORT: "false"
         run: |
@@ -156,7 +156,7 @@ jobs:
             exit 0
           fi
           # separate named session for reading results, so the ci action's own login/logout can't interfere
-          if ! fcli ssc session login --url "$SSC_URL" -t "$SSC_TOKEN" -k --ssc-session=report; then
+          if ! fcli ssc session login --url "$SSC_URL" -t "$SSC_TOKEN" -k --disable=sc-sast,sc-dast --ssc-session=report; then
             echo "::warning::SSC login failed"
             for repo in $BATCH; do status "$repo" "SSC login failed"; done
             exit 0

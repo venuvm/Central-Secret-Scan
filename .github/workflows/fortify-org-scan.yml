@@ -1,5 +1,8 @@
 # Central repo: .github/workflows/secret-scan-all-repos.yml
 # Scans the FULL git history of every non-archived repo in OWNERS for hard-coded secrets.
+# Triggers: weekly schedule + manual = whole org; repository_dispatch (sent by a push/PR in any repo) = that repo only.
+# Each repo is also scanned by Fortify SAST (ScanCentral/SSC); password-related categories
+# (Hardcoded Password, Empty Password, Null Password, ...) are pulled from SSC into the report.
 # The run always finishes green; every finding is listed per repo in the "report" job summary
 # and in a downloadable CSV/JSON artifact. Secret values are redacted.
 name: Org-wide secret scan
@@ -7,6 +10,11 @@ on:
   schedule:
     - cron: "30 20 * * 6"   # Sundays 02:00 IST (delete these 2 lines for manual runs only)
   workflow_dispatch:
+  repository_dispatch:            # fired by a push/PR in any repo (see caller file); scans just that repo
+    types: [repo-changed]
+
+concurrency:
+  group: secret-scan-${{ github.event.client_payload.repo || 'all' }}
 
 permissions:
   contents: read
@@ -15,6 +23,8 @@ env:
   OWNERS: "venuvm"                        # EDIT: space-separated org names and/or usernames
   EXCLUDE: "venuvm/Central-Secret-Scan"   # EDIT: repos to skip (space-separated, owner/repo)
   GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }} # token with read access to all target repos
+  # Fortify issue categories (regex, case-insensitive) to include in the report:
+  FORTIFY_CATEGORY_REGEX: "^(Password Management|Key Management)"
 
 jobs:
   discover:
@@ -23,9 +33,22 @@ jobs:
       batches: ${{ steps.list.outputs.batches }}
     steps:
       - id: list
+        env:
+          EVENT: ${{ github.event_name }}
+          TARGET_REPO: ${{ github.event.client_payload.repo }}
         run: |
           set -euo pipefail
           : > repos.txt
+          if [ "$EVENT" = "repository_dispatch" ]; then
+            # single-repo scan triggered by a push/PR; accept only owner/repo of an owner we manage
+            [[ "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Bad repo name"; exit 1; }
+            ok=0
+            for owner in $OWNERS; do
+              tr="${TARGET_REPO%%/*}"; [ "${tr,,}" = "${owner,,}" ] && ok=1
+            done
+            [ "$ok" -eq 1 ] || { echo "$TARGET_REPO is not under OWNERS"; exit 1; }
+            echo "$TARGET_REPO" > repos.txt
+          else
           for owner in $OWNERS; do
             type=$(gh api "users/$owner" --jq .type)
             if [ "$type" = "Organization" ]; then
@@ -37,6 +60,7 @@ jobs:
                 | grep -i "^$owner/" >> repos.txt || true
             fi
           done
+          fi
           for ex in $EXCLUDE; do
             grep -vix "$ex" repos.txt > tmp.txt || true
             mv tmp.txt repos.txt
@@ -49,6 +73,7 @@ jobs:
   scan:
     needs: discover
     runs-on: ubuntu-latest
+    timeout-minutes: 350    # Fortify scans wait for ScanCentral; GitHub's hard limit is 360
     strategy:
       fail-fast: false
       max-parallel: 5
@@ -99,6 +124,78 @@ jobs:
           done
           exit 0
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: fortify/github-action/setup@v3
+        with:
+          fcli: bootstrapped
+
+      - name: Fortify SAST - password-related vulnerabilities (never fails the job)
+        env:
+          BATCH: ${{ matrix.batch }}
+          IDX: ${{ strategy.job-index }}
+          SSC_URL: ${{ vars.SSC_URL }}
+          SSC_TOKEN: ${{ secrets.SSC_TOKEN }}
+          SC_SAST_TOKEN: ${{ secrets.SC_SAST_TOKEN }}
+          DO_APPVERSION_SUMMARY: "false"
+          DO_SAST_EXPORT: "false"
+        run: |
+          set +e
+          mkdir -p out
+          : > "out/fortify-$IDX.jsonl"
+          : > "out/fortify-status-$IDX.jsonl"
+          status() { jq -nc --arg r "$1" --arg s "$2" --argjson t "${3:-0}" --argjson p "${4:-0}" \
+                       '{repo:$r,status:$s,total:$t,password_related:$p}' >> "out/fortify-status-$IDX.jsonl"; }
+          if [ -z "$SSC_URL" ] || [ -z "$SSC_TOKEN" ] || [ -z "$SC_SAST_TOKEN" ]; then
+            echo "::warning::SSC_URL / SSC_TOKEN / SC_SAST_TOKEN not set - skipping Fortify SAST"
+            for repo in $BATCH; do status "$repo" "skipped (Fortify not configured)"; done
+            exit 0
+          fi
+          # separate named session for reading results, so the ci action's own login/logout can't interfere
+          if ! fcli ssc session login --url "$SSC_URL" -t "$SSC_TOKEN" --ssc-session=report; then
+            echo "::warning::SSC login failed"
+            for repo in $BATCH; do status "$repo" "SSC login failed"; done
+            exit 0
+          fi
+          for repo in $BATCH; do
+            echo "::group::Fortify: $repo"
+            branch=$(gh api "repos/$repo" --jq .default_branch)
+            av="$repo:$branch"
+            rm -rf fsrc issues.json
+            if ! gh repo clone "$repo" fsrc -- --depth 1; then
+              echo "::warning::could not clone $repo"; status "$repo" "clone failed"
+              echo "::endgroup::"; continue
+            fi
+            ( cd fsrc && SSC_APPVERSION="$av" fcli action run ci )   # package, scan, wait for completion
+            if [ $? -ne 0 ]; then
+              echo "::warning::Fortify scan failed for $repo"; status "$repo" "scan error"
+              echo "::endgroup::"; continue
+            fi
+            fcli ssc issue list --av "$av" --ssc-session=report -o json > issues.json
+            if [ $? -ne 0 ] || ! jq -e 'type=="array"' issues.json >/dev/null 2>&1; then
+              echo "::warning::could not read issues for $av"; status "$repo" "results unreadable"
+              echo "::endgroup::"; continue
+            fi
+            total=$(jq length issues.json)
+            if [ "$total" -gt 0 ] && ! jq -e '.[0] | (.issueName // .category) != null' issues.json >/dev/null; then
+              echo "::warning::unexpected issue format from fcli - category filter may miss findings"
+            fi
+            jq -c --arg r "$repo" --arg re "$FORTIFY_CATEGORY_REGEX" '.[]
+                | select((.issueName // .category // "") | test($re; "i"))
+                | {repo:$r, category:(.issueName // .category), file:(.fullFileName // .primaryLocation // ""),
+                   line:(.lineNumber // 0), severity:(.friority // .severity // ""), id:(.issueInstanceId // .id // "")}' \
+              issues.json >> "out/fortify-$IDX.jsonl"
+            pw=$(jq -s --arg r "$repo" '[.[] | select(.repo==$r)] | length' "out/fortify-$IDX.jsonl")
+            echo "$av: $total issue(s) in SSC, $pw password-related"
+            status "$repo" "scanned" "$total" "$pw"
+            echo "::endgroup::"
+          done
+          fcli ssc session logout --ssc-session=report
+          exit 0
+
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -126,6 +223,13 @@ jobs:
           cat out/status-*.jsonl   2>/dev/null | jq -s 'sort_by(.repo)' > status.json
           [ -s all-findings.json ] || echo '[]' > all-findings.json
           [ -s status.json ] || echo '[]' > status.json
+          cat out/fortify-[0-9]*.jsonl 2>/dev/null | jq -s '.' > fortify-findings.json
+          cat out/fortify-status-*.jsonl 2>/dev/null | jq -s 'sort_by(.repo)' > fortify-status.json
+          [ -s fortify-findings.json ] || echo '[]' > fortify-findings.json
+          [ -s fortify-status.json ] || echo '[]' > fortify-status.json
+          jq -r '(["repo","category","severity","file","line","issue_id"] | @csv),
+                 (.[] | [.repo,.category,.severity,.file,.line,.id] | @csv)' \
+             fortify-findings.json > fortify-findings.csv
 
           # CSV for download / Excel
           jq -r --arg s "$server" '
@@ -147,12 +251,24 @@ jobs:
             echo "- Total findings: **$total**"
             echo "- Repos that could not be scanned: **$repos_failed**"
             echo
-            echo "## Summary per repo"
+            echo "- Fortify password-related findings: **$(jq length fortify-findings.json)**"
+            echo
+            echo "## Summary per repo (gitleaks secret scan)"
             echo "| Repo | Status | Findings |"
             echo "|---|---|---|"
             jq -r '.[] | "| \(.repo) | \(.status) | \(.count) |"' status.json
             echo
-            echo "## All findings, per repo"
+            echo "## Fortify SAST: password-related vulnerabilities"
+            echo "| Repo | Fortify status | All SSC issues | Password-related |"
+            echo "|---|---|---|---|"
+            jq -r '.[] | "| \(.repo) | \(.status) | \(.total) | \(.password_related) |"' fortify-status.json
+            echo
+            jq -r 'group_by(.repo)[] |
+              "### \(.[0].repo) (\(length))\n\n| Category | Severity | File | Line |\n|---|---|---|---|\n" +
+              ([.[] | "| \(.category) | \(.severity) | \(.file) | \(.line) |"] | join("\n")) + "\n"' \
+              fortify-findings.json
+            echo
+            echo "## All secret findings, per repo (gitleaks)"
             jq -r --arg s "$server" '
               group_by(.repo)[] |
               "### \(.[0].repo) (\(length))\n\n| Rule | File | Line | Commit | Author | Date |\n|---|---|---|---|---|---|\n" +
@@ -177,3 +293,6 @@ jobs:
             secret-findings.csv
             all-findings.json
             status.json
+            fortify-findings.csv
+            fortify-findings.json
+            fortify-status.json

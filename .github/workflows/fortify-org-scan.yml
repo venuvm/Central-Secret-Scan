@@ -1,193 +1,102 @@
-name: Central Secret Scan
-
+# Central repo: .github/workflows/secret-scan-all-repos.yml
+# Scans the FULL git history of every non-archived repo in OWNERS for hard-coded secrets.
+# The run always finishes green; every finding is listed per repo in the "report" job summary
+# and in a downloadable CSV/JSON artifact. Secret values are redacted.
+name: Org-wide secret scan
 on:
-  repository_dispatch:
-    types: [secret-scan]
-
+  schedule:
+    - cron: "30 20 * * 6"   # Sundays 02:00 IST (delete these 2 lines for manual runs only)
   workflow_dispatch:
-    inputs:
-      repository:
-        description: "Repository to scan (owner/repo)"
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 env:
-  OWNERS: "venuvm"
-  EXCLUDE: "venuvm/Central-Secret-Scan"
-  GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }}
+  OWNERS: "venuvm"                        # EDIT: space-separated org names and/or usernames
+  EXCLUDE: "venuvm/Central-Secret-Scan"   # EDIT: repos to skip (space-separated, owner/repo)
+  GH_TOKEN: ${{ secrets.ORG_READ_TOKEN }} # token with read access to all target repos
 
 jobs:
   discover:
     runs-on: ubuntu-latest
-
     outputs:
-      batches: ${{ steps.select.outputs.batches }}
-
+      batches: ${{ steps.list.outputs.batches }}
     steps:
-      - name: Select and validate repository
-        id: select
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          MANUAL_REPO: ${{ inputs.repository }}
-          DISPATCH_REPO: ${{ github.event.client_payload.repository }}
+      - id: list
         run: |
           set -euo pipefail
-
-          if [[ "$EVENT_NAME" == "repository_dispatch" ]]; then
-            repo="$DISPATCH_REPO"
-          else
-            repo="$MANUAL_REPO"
-          fi
-
-          repo="${repo,,}"
-
-          if [[ ! "$repo" =~ ^[a-z0-9_.-]+/[a-z0-9_.-]+$ ]]; then
-            echo "::error::Invalid repository name: $repo"
-            exit 1
-          fi
-
-          owner="${repo%%/*}"
-
-          allowed=false
-          for item in $OWNERS; do
-            if [[ "${item,,}" == "$owner" ]]; then
-              allowed=true
-              break
+          : > repos.txt
+          for owner in $OWNERS; do
+            type=$(gh api "users/$owner" --jq .type)
+            if [ "$type" = "Organization" ]; then
+              gh api --paginate "orgs/$owner/repos?per_page=100&type=all" \
+                --jq '.[] | select((.archived | not) and .size > 0) | .full_name' >> repos.txt
+            else
+              gh api --paginate "user/repos?affiliation=owner&per_page=100" \
+                --jq '.[] | select((.archived | not) and .size > 0) | .full_name' \
+                | grep -i "^$owner/" >> repos.txt || true
             fi
           done
-
-          if [[ "$allowed" != "true" ]]; then
-            echo "::error::Repository owner is not allowed: $owner"
-            exit 1
-          fi
-
-          for excluded in $EXCLUDE; do
-            if [[ "${excluded,,}" == "$repo" ]]; then
-              echo "::error::Repository is excluded: $repo"
-              exit 1
-            fi
+          for ex in $EXCLUDE; do
+            grep -vix "$ex" repos.txt > tmp.txt || true
+            mv tmp.txt repos.txt
           done
-
-          gh api "repos/$repo" \
-            --jq '{full_name, archived, size}' > repo-info.json
-
-          archived=$(jq -r '.archived' repo-info.json)
-          size=$(jq -r '.size' repo-info.json)
-
-          if [[ "$archived" == "true" || "$size" -eq 0 ]]; then
-            echo "::error::Repository is archived or empty"
-            exit 1
-          fi
-
-          batches=$(jq -nc --arg repo "$repo" '[$repo]')
-
+          test -s repos.txt || { echo "No repos found for: $OWNERS"; exit 1; }
+          echo "Repos to scan: $(wc -l < repos.txt)"; cat repos.txt
+          batches=$(jq -R . repos.txt | jq -sc '[range(0; length; 10) as $i | .[$i:$i+10] | join(" ")]')
           echo "batches=$batches" >> "$GITHUB_OUTPUT"
-          echo "Selected repository: $repo"
 
   scan:
     needs: discover
     runs-on: ubuntu-latest
-
     strategy:
       fail-fast: false
+      max-parallel: 5
       matrix:
         batch: ${{ fromJson(needs.discover.outputs.batches) }}
-
     steps:
-      - name: Install Gitleaks
+      - name: Install gitleaks
         run: |
           set -euo pipefail
-
-          tag=$(gh api repos/gitleaks/gitleaks/releases/latest \
-            --jq .tag_name)
-
-          curl -sSfL \
-            "https://github.com/gitleaks/gitleaks/releases/download/${tag}/gitleaks_${tag#v}_linux_x64.tar.gz" \
+          tag=$(gh api repos/gitleaks/gitleaks/releases/latest --jq .tag_name)
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/${tag}/gitleaks_${tag#v}_linux_x64.tar.gz" \
             | tar xz gitleaks
-
           sudo mv gitleaks /usr/local/bin/
           gitleaks version
 
-      - name: Scan selected repository
+      - name: Scan repositories (never fails the job)
         env:
           BATCH: ${{ matrix.batch }}
           IDX: ${{ strategy.job-index }}
         run: |
           set +e
-
           mkdir -p out
-
           : > "out/findings-$IDX.jsonl"
           : > "out/status-$IDX.jsonl"
-
           for repo in $BATCH; do
-
             echo "::group::$repo"
-
             rm -rf src report.json
-
-            if ! gh repo clone "$repo" src; then
-              echo "::warning::Could not clone $repo"
-
-              jq -nc --arg r "$repo" \
-                '{repo:$r,status:"clone failed",count:0}' \
-                >> "out/status-$IDX.jsonl"
-
-              echo "::endgroup::"
-              continue
+            if ! gh repo clone "$repo" src; then      # full history, not shallow
+              echo "::warning::could not clone $repo"
+              jq -nc --arg r "$repo" '{repo:$r,status:"clone failed",count:0}' >> "out/status-$IDX.jsonl"
+              echo "::endgroup::"; continue
             fi
-
-            gitleaks git src \
-              --redact \
-              --no-banner \
-              --exit-code 0 \
-              --report-format json \
-              --report-path report.json
-
+            gitleaks git src --redact --no-banner --exit-code 0 \
+              --report-format json --report-path report.json
             rc=$?
-
-            if [[ "$rc" -ne 0 || ! -f report.json ]]; then
-
-              echo "::warning::Gitleaks failed on $repo"
-
-              jq -nc --arg r "$repo" \
-                '{repo:$r,status:"scan error",count:0}' \
-                >> "out/status-$IDX.jsonl"
-
+            if [ "$rc" -ne 0 ] || [ ! -f report.json ]; then
+              echo "::warning::gitleaks failed on $repo (exit $rc)"
+              jq -nc --arg r "$repo" '{repo:$r,status:"scan error",count:0}' >> "out/status-$IDX.jsonl"
             else
-
               n=$(jq length report.json)
-
               echo "$repo: $n finding(s)"
-
-              jq -nc \
-                --arg r "$repo" \
-                --argjson n "$n" \
-                '{repo:$r,status:"scanned",count:$n}' \
-                >> "out/status-$IDX.jsonl"
-
-              jq -c --arg r "$repo" \
-                '.[] | {
-                  repo:$r,
-                  rule:.RuleID,
-                  description:.Description,
-                  file:.File,
-                  line:.StartLine,
-                  commit:.Commit,
-                  author:.Author,
-                  date:.Date
-                }' report.json \
+              jq -nc --arg r "$repo" --argjson n "$n" '{repo:$r,status:"scanned",count:$n}' >> "out/status-$IDX.jsonl"
+              jq -c --arg r "$repo" '.[] | {repo:$r, rule:.RuleID, description:.Description, file:.File,
+                    line:.StartLine, commit:.Commit, author:.Author, date:.Date}' report.json \
                 >> "out/findings-$IDX.jsonl"
-
             fi
-
             echo "::endgroup::"
-
           done
-
           exit 0
 
       - uses: actions/upload-artifact@v4
@@ -201,7 +110,6 @@ jobs:
     needs: scan
     if: always()
     runs-on: ubuntu-latest
-
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -212,45 +120,24 @@ jobs:
       - name: Build report
         run: |
           set +e
-
           server="${GITHUB_SERVER_URL:-https://github.com}"
+          touch out/dummy.jsonl
+          cat out/findings-*.jsonl 2>/dev/null | jq -s '.' > all-findings.json
+          cat out/status-*.jsonl   2>/dev/null | jq -s 'sort_by(.repo)' > status.json
+          [ -s all-findings.json ] || echo '[]' > all-findings.json
+          [ -s status.json ] || echo '[]' > status.json
 
-          mkdir -p out
-
-          find out -name 'findings-*.jsonl' -type f \
-            -exec cat {} + 2>/dev/null | jq -s '.' \
-            > all-findings.json
-
-          find out -name 'status-*.jsonl' -type f \
-            -exec cat {} + 2>/dev/null | jq -s 'sort_by(.repo)' \
-            > status.json
-
-          [[ -s all-findings.json ]] || echo '[]' > all-findings.json
-          [[ -s status.json ]] || echo '[]' > status.json
-
+          # CSV for download / Excel
           jq -r --arg s "$server" '
-            (["repo","rule","description","file","line",
-              "commit","author","date","link"] | @csv),
-            (.[] | [
-              .repo,.rule,.description,.file,.line,
-              .commit,.author,.date,
-              "\($s)/\(.repo)/blob/\(.commit)/\(.file)#L\(.line)"
-            ] | @csv)
-          ' all-findings.json > secret-findings.csv
+            (["repo","rule","description","file","line","commit","author","date","link"] | @csv),
+            (.[] | [.repo,.rule,.description,.file,.line,.commit,.author,.date,
+                    "\($s)/\(.repo)/blob/\(.commit)/\(.file)#L\(.line)"] | @csv)' \
+            all-findings.json > secret-findings.csv
 
           total=$(jq length all-findings.json)
-
-          repos_scanned=$(jq \
-            '[.[] | select(.status=="scanned")] | length' \
-            status.json)
-
-          repos_with=$(jq \
-            '[.[] | select(.count>0)] | length' \
-            status.json)
-
-          repos_failed=$(jq \
-            '[.[] | select(.status!="scanned")] | length' \
-            status.json)
+          repos_scanned=$(jq '[.[]|select(.status=="scanned")]|length' status.json)
+          repos_with=$(jq '[.[]|select(.count>0)]|length' status.json)
+          repos_failed=$(jq '[.[]|select(.status!="scanned")]|length' status.json)
 
           {
             echo "# Secret scan report"
@@ -260,43 +147,27 @@ jobs:
             echo "- Total findings: **$total**"
             echo "- Repos that could not be scanned: **$repos_failed**"
             echo
-
             echo "## Summary per repo"
             echo "| Repo | Status | Findings |"
             echo "|---|---|---|"
-
-            jq -r '.[] |
-              "| \(.repo) | \(.status) | \(.count) |"' \
-              status.json
-
+            jq -r '.[] | "| \(.repo) | \(.status) | \(.count) |"' status.json
             echo
             echo "## All findings, per repo"
-
             jq -r --arg s "$server" '
               group_by(.repo)[] |
-              "### \(.[0].repo) (\(length))\n\n" +
-              "| Rule | File | Line | Commit | Author | Date |\n" +
-              "|---|---|---|---|---|---|\n" +
-              ([.[] |
-                "| \(.rule) | \($s)/\(.repo)/blob/\(.commit)/\(.file)#L\(.line) | \(.line) | \(.commit[0:8]) | \(.author) | \(.date[0:10]) |"
-              ] | join("\n")) + "\n"
-            ' all-findings.json
-
+              "### \(.[0].repo) (\(length))\n\n| Rule | File | Line | Commit | Author | Date |\n|---|---|---|---|---|---|\n" +
+              ([.[] | "| \(.rule) | [\(.file)](\($s)/\(.repo)/blob/\(.commit)/\(.file)#L\(.line)) | \(.line) | \(.commit[0:8]) | \(.author) | \(.date[0:10]) |"] | join("\n")) + "\n"' \
+              all-findings.json
           } > summary.md
 
-          if [[ "$(stat -c%s summary.md)" -gt 900000 ]]; then
+          # GitHub caps a job summary at 1 MiB
+          if [ "$(stat -c%s summary.md)" -gt 900000 ]; then
             head -c 900000 summary.md > summary.trunc
-
-            printf '\n\n> Summary truncated. Download the artifact for full results.\n' \
-              >> summary.trunc
-
+            printf '\n\n> Summary truncated - download the **secret-scan-report** artifact for the full list.\n' >> summary.trunc
             mv summary.trunc summary.md
           fi
-
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
-
           echo "Total findings: $total"
-
           exit 0
 
       - uses: actions/upload-artifact@v4
